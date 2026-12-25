@@ -194,6 +194,14 @@ function saveAlerts(alerts) {
   fs.writeFileSync(ALERTS_PATH, JSON.stringify(alerts, null, 2) + '\n', 'utf8');
 }
 
+function clearSlotAlerts(slot) {
+  const alerts = loadAlerts();
+  if (alerts.slots && Object.hasOwn(alerts.slots, slot)) {
+    delete alerts.slots[slot];
+    saveAlerts(alerts);
+  }
+}
+
 const localDateFormatters = new Map();
 
 function getLocalDateParts(date = new Date(), timeZone = USAGE_ALERT_TIMEZONE) {
@@ -347,11 +355,13 @@ function getCurrentWeekCycleStart(resetAt) {
 }
 
 function getHistoryWeekSamples(slot, resetAt, now = Date.now()) {
-  const cycleStart = getCurrentWeekCycleStart(resetAt);
+  const connected = loadStore().accounts[slot];
+  const cycleStart = Math.max(getCurrentWeekCycleStart(resetAt), Number(connected?.connectedAt || 0));
   return loadHistory().snapshots
     .filter(snapshot => snapshot.timestamp >= cycleStart && snapshot.timestamp <= now)
     .map(snapshot => {
       const account = snapshot.accounts?.[slot];
+      if (connected?.email && account?.email !== connected.email) return null;
       const week = (account?.windows || []).find(window => window?.label === 'Week');
       return week && Number.isFinite(Number(week.usedPercent))
         ? { at: snapshot.timestamp, weekPercent: Number(week.usedPercent) }
@@ -363,13 +373,13 @@ function getHistoryWeekSamples(slot, resetAt, now = Date.now()) {
 function getHistoryShortSamples(slot, shortWindow, now = Date.now()) {
   const durationHours = Number.parseFloat(String(shortWindow?.label || '').match(/^(\d+(?:\.\d+)?)h$/i)?.[1] || '5');
   const resetAt = Number(shortWindow?.resetAt || 0);
-  const cycleStart = resetAt > now
-    ? resetAt - durationHours * 60 * 60 * 1000
-    : now - durationHours * 60 * 60 * 1000;
+  const connected = loadStore().accounts[slot];
+  const cycleStart = Math.max(Number(connected?.connectedAt || 0), (resetAt > now ? resetAt : now) - durationHours * 60 * 60 * 1000);
   return loadHistory().snapshots
     .filter(snapshot => snapshot.timestamp >= cycleStart && snapshot.timestamp <= now)
     .map(snapshot => {
       const account = snapshot.accounts?.[slot];
+      if (connected?.email && account?.email !== connected.email) return null;
       const short = (account?.windows || []).find(window => window?.label === shortWindow?.label);
       return short && Number.isFinite(Number(short.usedPercent))
         ? { at: snapshot.timestamp, weekPercent: Number(short.usedPercent) }
@@ -494,20 +504,6 @@ function getEstimatedWeekPercent(rawWeekPercent, rawShortPercent, state) {
   return estimated;
 }
 
-function isLikelyTransientWeekZero(state, rawWeekPercent, now = Date.now()) {
-  const raw = Number(rawWeekPercent);
-  const last = Number(state?.lastSeenWeekPercent ?? state?.rawWeekPercent ?? state?.baselineWeekPercent);
-  const storedResetAt = Number(state?.resetAt || 0);
-  const resetWindowReached = Number.isFinite(storedResetAt) && storedResetAt > 0
-    ? now >= storedResetAt - 10 * 60 * 1000
-    : false;
-  return Number.isFinite(raw)
-    && raw <= 1
-    && Number.isFinite(last)
-    && last >= 20
-    && !resetWindowReached;
-}
-
 function isLikelyTransientWeekRebound(state, rawWeekPercent, now) {
   const raw = Number(rawWeekPercent);
   const baseline = Number(state?.baselineWeekPercent);
@@ -553,10 +549,7 @@ function getCodexUsageAlertMetrics(slot, account) {
   const state = alerts.slots?.[slot] || null;
   const rawWeekPercent = Number(weekWindow.usedPercent);
   const rawShortPercent = Number(shortWindow?.usedPercent);
-  const displayWeekPercent = isLikelyTransientWeekZero(state, rawWeekPercent)
-    ? Number(state?.lastSeenWeekPercent ?? state?.rawWeekPercent ?? rawWeekPercent)
-    : rawWeekPercent;
-  const currentWeekPercent = getEstimatedWeekPercent(displayWeekPercent, rawShortPercent, state);
+  const currentWeekPercent = getEstimatedWeekPercent(rawWeekPercent, rawShortPercent, state);
   const resetAt = Number(weekWindow.resetAt || 0) || null;
   const remainingWeekPercent = Math.max(0, 100 - currentWeekPercent);
   const remainingBudgetHours = getBudgetMs(now, resetAt) / (60 * 60 * 1000);
@@ -717,26 +710,15 @@ async function maybeSendCodexDailyUsageAlert(slot, account) {
   const rawShortPercent = Number(shortWindow?.usedPercent);
   const resetAt = Number(weekWindow.resetAt || 0) || null;
 
-  const previousBaselinePercent = Number(state?.baselineWeekPercent ?? state?.baseWeekPercent ?? NaN);
-  const resetMoved = Boolean(resetAt && state?.resetAt && Math.abs(resetAt - Number(state.resetAt)) > 60 * 60 * 1000);
-  if (state && isLikelyTransientWeekZero(state, rawWeekPercent)) {
-    state.transientWeekZeroSeenAt ||= now;
-    alerts.slots[slot] = state;
-    saveAlerts(alerts);
-    return;
-  }
-  if (state && rawWeekPercent > 1 && state.transientWeekZeroSeenAt) {
-    delete state.transientWeekZeroSeenAt;
-  }
-  if (
-    !state
-    || (rawWeekPercent < previousBaselinePercent && resetMoved)
-  ) {
+  const previousRawPercent = Number(state?.rawWeekPercent ?? state?.lastSeenWeekPercent ?? NaN);
+  if (!state || rawWeekPercent < previousRawPercent) {
     state = buildUsageAlertState({ dateKey, now, currentWeekPercent: rawWeekPercent, resetAt });
     alerts.slots[slot] = state;
     saveAlerts(alerts);
     return;
   }
+  delete state.transientWeekZeroSeenAt;
+  state.resetAt = resetAt;
 
   if (
     !Number.isFinite(Number(state.baselineAt))
@@ -755,7 +737,7 @@ async function maybeSendCodexDailyUsageAlert(slot, account) {
       ...migrated,
       notifiedAt: state.notifiedAt || null,
       notifiedRateMultiple: state.notifiedRateMultiple || 0,
-      lastSeenWeekPercent: currentWeekPercent,
+      lastSeenWeekPercent: rawWeekPercent,
     };
     alerts.slots[slot] = state;
   }
@@ -1808,11 +1790,13 @@ async function refreshUsageForSlot(slot) {
       }
     }
 
-    if (isLikelyTransientUsageGlitch(account.usage, usage)) {
+    const previouslyObservedUsage = account.usage?.raw ? toUsageSnapshot(account.usage.raw) : null;
+    const checkedAt = Date.now();
+    if (isLikelyTransientUsageGlitch(account.usage, usage, checkedAt, previouslyObservedUsage)) {
       console.warn(`Ignoring transient Codex usage glitch for ${slot}: Week ${getWeekWindowFromUsage(account.usage)?.usedPercent} -> ${getWeekWindowFromUsage(usage)?.usedPercent}`);
       working.usageGlitchAt = Date.now();
     }
-    usage = preserveTransientWindowRegressions(account.usage, usage);
+    usage = preserveTransientWindowRegressions(account.usage, usage, checkedAt, previouslyObservedUsage);
 
     working.usage = usage;
 
@@ -1909,36 +1893,18 @@ async function refreshClaudeCode() {
   }
 }
 
-function getStableUsageForView(slot, account) {
-  const usage = account?.usage || null;
-  if (!usage?.windows?.length) return usage;
-  const weekWindow = getWeekWindow(account);
-  const alerts = loadAlerts();
-  const state = alerts.slots?.[slot] || null;
-  if (!weekWindow || !isLikelyTransientWeekZero(state, Number(weekWindow.usedPercent))) return usage;
-  const stableWeekPercent = Number(state.lastSeenWeekPercent ?? state.rawWeekPercent);
-  if (!Number.isFinite(stableWeekPercent)) return usage;
-  return {
-    ...usage,
-    windows: usage.windows.map(window => window?.label === 'Week'
-      ? { ...window, usedPercent: stableWeekPercent, estimated: true }
-      : window),
-  };
-}
-
 function sanitizeAccount(slot, account) {
   if (!account) {
     return { slot, connected: false };
   }
-  const stableUsage = getStableUsageForView(slot, account);
   return {
     slot,
     connected: true,
     email: account.email || null,
     accountId: account.accountId || null,
     planTypeFromJwt: account.planTypeFromJwt || null,
-    usage: stableUsage,
-    alertMetrics: getCodexUsageAlertMetrics(slot, { ...account, usage: stableUsage }),
+    usage: account.usage || null,
+    alertMetrics: getCodexUsageAlertMetrics(slot, account),
     expires: account.expires || null,
     updatedAt: account.updatedAt || null,
     lastCheckedAt: account.lastCheckedAt || null,
@@ -2262,6 +2228,7 @@ async function handleApi(req, res, url) {
     const store = loadStore();
     store.accounts[slot] = null;
     saveStore(store);
+    clearSlotAlerts(slot);
     json(res, 200, { ok: true, slot, account: sanitizeAccount(slot, null) });
     return true;
   }
@@ -2274,6 +2241,7 @@ async function handleApi(req, res, url) {
     }
     delete store.accounts[slot];
     saveStore(store);
+    clearSlotAlerts(slot);
     json(res, 200, { ok: true, slot, accounts: getAccountsView() });
     return true;
   }
@@ -2309,6 +2277,7 @@ async function handleApi(req, res, url) {
         json(res, 409, { ok: false, error: `This account is already connected (${dup.email || dup.slot})` });
         return true;
       }
+      clearSlotAlerts(pending.slot);
       store.accounts[pending.slot] = {
         slot: pending.slot,
         access: creds.access,
@@ -2318,6 +2287,7 @@ async function handleApi(req, res, url) {
         email: profile.email,
         planTypeFromJwt: profile.planTypeFromJwt,
         usage: null,
+        connectedAt: Date.now(),
         updatedAt: Date.now(),
         lastCheckedAt: null,
         lastError: null,
@@ -2358,6 +2328,7 @@ async function handleAuthCallback(req, res, url) {
       pendingLogins.delete(state);
       return sendHtml(res, 409, `<!doctype html><html><head><meta charset="utf-8"><title>Duplicate</title><style>body{font-family:system-ui;margin:40px;background:#0b1020;color:#e6edf3}a{color:#8ab4ff}</style></head><body><h1>Account already connected</h1><p>This account is already used (${dup.email || dup.slot}).</p><p><a href="/">Back to dashboard</a></p></body></html>`);
     }
+    clearSlotAlerts(pending.slot);
     store.accounts[pending.slot] = {
       slot: pending.slot,
       access: creds.access,
@@ -2367,6 +2338,7 @@ async function handleAuthCallback(req, res, url) {
       email: profile.email,
       planTypeFromJwt: profile.planTypeFromJwt,
       usage: null,
+      connectedAt: Date.now(),
       updatedAt: Date.now(),
       lastCheckedAt: null,
       lastError: null,
