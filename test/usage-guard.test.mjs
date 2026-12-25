@@ -82,3 +82,23 @@ test('accepts an early five-hour rollover when the API advances the reset by mos
   assert.equal(stable.windows.find(window => window.label === '5h').usedPercent, 4)
   assert.equal(stable.windows.find(window => window.label === '5h').resetAt, now + 4.5 * hour)
 })
+
+test('accepts a weekly reset before the old reset time when the new cycle moves', () => {
+  const previous = usage(92, resetAt)
+  const next = usage(0, now + 7 * 24 * hour)
+  assert.equal(isLikelyTransientUsageGlitch(previous, next, now), false)
+  assert.equal(preserveTransientWindowRegressions(previous, next, now).windows[1].usedPercent, 0)
+  assert.equal(preserveTransientWindowRegressions(previous, next, now).windows[1].resetAt, now + 7 * 24 * hour)
+})
+
+test('accepts repeated low values after an unscheduled reset with unchanged reset times', () => {
+  const previous = usage(92, resetAt)
+  previous.windows[0] = { label: '5h', usedPercent: 80, resetAt: now + hour }
+  const next = usage(0, resetAt)
+  next.windows[0] = { label: '5h', usedPercent: 0, resetAt: now + hour }
+  const stable = preserveTransientWindowRegressions(previous, next, now)
+  assert.equal(stable.windows[0].usedPercent, 80)
+  assert.equal(stable.windows[1].usedPercent, 92)
+  assert.equal(isLikelyTransientUsageGlitch(stable, next, now + 60_000, next), false)
+  assert.deepEqual(preserveTransientWindowRegressions(stable, next, now + 60_000, next), next)
+})

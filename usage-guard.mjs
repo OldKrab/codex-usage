@@ -2,47 +2,46 @@ export function getWeekWindowFromUsage(usage) {
   return (usage?.windows || []).find(window => window?.label === 'Week')
 }
 
-export function isLikelyTransientUsageGlitch(previousUsage, nextUsage, now = Date.now()) {
-  const previousWeek = getWeekWindowFromUsage(previousUsage)
-  const nextWeek = getWeekWindowFromUsage(nextUsage)
-  if (!previousWeek || !nextWeek) return false
-  const previousUsed = Number(previousWeek.usedPercent)
-  const nextUsed = Number(nextWeek.usedPercent)
-  const previousResetAt = Number(previousWeek.resetAt || 0)
-  const resetWindowReached = Number.isFinite(previousResetAt) && previousResetAt > 0
-    ? now >= previousResetAt - 10 * 60 * 1000
-    : false
-  return Number.isFinite(previousUsed)
-    && Number.isFinite(nextUsed)
-    && nextUsed < previousUsed
-    && nextUsed <= 1
-    && !resetWindowReached
+const minute = 60 * 1000
+const hour = 60 * minute
+
+function isWindowReset(previous, next, now) {
+  const previousResetAt = Number(previous.resetAt || 0)
+  const nextResetAt = Number(next.resetAt || 0)
+  if (previousResetAt > 0 && now >= previousResetAt - 10 * minute) return true
+  if (previousResetAt <= 0 || nextResetAt <= 0) return false
+  if (next.label === 'Week') return Math.abs(nextResetAt - previousResetAt) > hour
+  const shortHours = Number.parseFloat(next.label)
+  return /^\d+(?:\.\d+)?h$/i.test(next.label) && nextResetAt - previousResetAt >= shortHours * hour / 2
 }
 
-export function preserveTransientWindowRegressions(previousUsage, nextUsage, now = Date.now()) {
+function isConfirmedRegression(previous, next, previouslyObserved) {
+  if (!previouslyObserved || !Number.isFinite(previouslyObserved.usedPercent)) return false
+  return previouslyObserved.usedPercent < previous.usedPercent
+    && next.usedPercent >= previouslyObserved.usedPercent
+    && Math.abs(Number(next.resetAt || 0) - Number(previouslyObserved.resetAt || 0)) <= 10 * minute
+}
+
+function isTransientRegression(previous, next, now, previouslyObserved) {
+  if (!previous || !next || !Number.isFinite(previous.usedPercent) || !Number.isFinite(next.usedPercent)) return false
+  return next.usedPercent < previous.usedPercent
+    && (/^\d+(?:\.\d+)?h$/i.test(next.label) || next.usedPercent <= 1)
+    && !isWindowReset(previous, next, now)
+    && !isConfirmedRegression(previous, next, previouslyObserved)
+}
+
+export function isLikelyTransientUsageGlitch(previousUsage, nextUsage, now = Date.now(), previouslyObservedUsage) {
+  return isTransientRegression(getWeekWindowFromUsage(previousUsage), getWeekWindowFromUsage(nextUsage), now, getWeekWindowFromUsage(previouslyObservedUsage))
+}
+
+export function preserveTransientWindowRegressions(previousUsage, nextUsage, now = Date.now(), previouslyObservedUsage) {
   if (!nextUsage?.windows) return nextUsage
   return {
     ...nextUsage,
     windows: nextUsage.windows.map(window => {
       const previous = (previousUsage?.windows || []).find(candidate => candidate?.label === window?.label)
-      const previousUsed = Number(previous?.usedPercent)
-      const nextUsed = Number(window?.usedPercent)
-      const previousResetAt = Number(previous?.resetAt || 0)
-      const nextResetAt = Number(window?.resetAt || 0)
-      const resetWindowReached = previousResetAt > 0 && now >= previousResetAt - 10 * 60 * 1000
-      const isShortWindow = /^\d+(?:\.\d+)?h$/i.test(String(window?.label || ''))
-      const shortWindowHours = isShortWindow ? Number.parseFloat(String(window.label)) : 0
-      const resetCycleAdvanced = isShortWindow
-        && previousResetAt > 0
-        && nextResetAt - previousResetAt >= shortWindowHours * 60 * 60 * 1000 / 2
-      const transientRegression = nextUsed < previousUsed
-        && !resetWindowReached
-        && !resetCycleAdvanced
-        && (isShortWindow || nextUsed <= 1)
-      return previous
-        && Number.isFinite(previousUsed)
-        && Number.isFinite(nextUsed)
-        && transientRegression
+      const previouslyObserved = (previouslyObservedUsage?.windows || []).find(candidate => candidate?.label === window?.label)
+      return isTransientRegression(previous, window, now, previouslyObserved)
         ? { ...window, ...previous }
         : window
     }),
